@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 # Copyright (c) Facebook, Inc. and its affiliates.
-import concurrent.futures
+
 import logging
 import numpy as np
 import time
@@ -71,12 +71,6 @@ class HookBase:
         """
         pass
 
-    def after_backward(self):
-        """
-        Called after the backward pass of each iteration.
-        """
-        pass
-
     def after_step(self):
         """
         Called after each iteration.
@@ -130,6 +124,9 @@ class TrainerBase:
         for h in hooks:
             assert isinstance(h, HookBase)
             # To avoid circular reference, hooks and trainer cannot own each other.
+            # This normally does not matter, but will cause memory leak if the
+            # involved objects contain __del__:
+            # See http://engineering.hearsaysocial.com/2013/06/16/circular-references-in-python/
             h.trainer = weakref.proxy(self)
         self._hooks.extend(hooks)
 
@@ -143,13 +140,14 @@ class TrainerBase:
 
         self.iter = self.start_iter = start_iter
         self.max_iter = max_iter
-
+        #print(self.max_iter)
+        #assert 1 == 0
         with EventStorage(start_iter) as self.storage:
             try:
                 self.before_train()
                 for self.iter in range(start_iter, max_iter):
                     self.before_step()
-                    self.run_step()
+                    self.run_step(self.max_iter) # 把最大iter传入
                     self.after_step()
                 # self.iter == max_iter can be used by `after_train` to
                 # tell whether the training successfully finished or failed
@@ -178,15 +176,11 @@ class TrainerBase:
         for h in self._hooks:
             h.before_step()
 
-    def after_backward(self):
-        for h in self._hooks:
-            h.after_backward()
-
     def after_step(self):
         for h in self._hooks:
             h.after_step()
 
-    def run_step(self):
+    def run_step(self, max_iter):
         raise NotImplementedError
 
     def state_dict(self):
@@ -239,26 +233,13 @@ class SimpleTrainer(TrainerBase):
     or write your own training loop.
     """
 
-    def __init__(
-        self,
-        model,
-        data_loader,
-        optimizer,
-        gather_metric_period=1,
-        zero_grad_before_forward=False,
-        async_write_metrics=False,
-    ):
+    def __init__(self, model, data_loader, optimizer):
         """
         Args:
             model: a torch Module. Takes a data from data_loader and returns a
                 dict of losses.
             data_loader: an iterable. Contains data to be used to call model.
             optimizer: a torch optimizer.
-            gather_metric_period: an int. Every gather_metric_period iterations
-                the metrics are gathered from all the ranks to rank 0 and logged.
-            zero_grad_before_forward: whether to zero the gradients before the forward.
-            async_write_metrics: bool. If True, then write metrics asynchronously to improve
-                training speed
         """
         super().__init__()
 
@@ -271,18 +252,13 @@ class SimpleTrainer(TrainerBase):
         model.train()
 
         self.model = model
-        self.data_loader = data_loader
-        # to access the data loader iterator, call `self._data_loader_iter`
-        self._data_loader_iter_obj = None
-        self.optimizer = optimizer
-        self.gather_metric_period = gather_metric_period
-        self.zero_grad_before_forward = zero_grad_before_forward
-        self.async_write_metrics = async_write_metrics
-        # create a thread pool that can execute non critical logic in run_step asynchronically
-        # use only 1 worker so tasks will be executred in order of submitting.
-        self.concurrent_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        
 
-    def run_step(self):
+        self.data_loader = data_loader
+        self._data_loader_iter = iter(data_loader)
+        self.optimizer = optimizer
+        
+    def run_step(self, max_iter):
         """
         Implement the standard training logic described above.
         """
@@ -294,86 +270,109 @@ class SimpleTrainer(TrainerBase):
         data = next(self._data_loader_iter)
         data_time = time.perf_counter() - start
 
-        if self.zero_grad_before_forward:
-            """
-            If you need to accumulate gradients or do something similar, you can
-            wrap the optimizer with your custom `zero_grad()` method.
-            """
-            self.optimizer.zero_grad()
-
         """
         If you want to do something with the losses, you can wrap the model.
         """
-        loss_dict = self.model(data)
+        loss_dict = self.model(data, self.optimizer)
+
+        # 增加参数正则化
+        #if self.ft_cls:
+        #    loss = torch.tensor(0.0, device=self.model.device)
+        #    for n, v in self.model.named_parameters():
+        #        assert n in self.old_param
+        #        loss += torch.norm(v-self.old_param[n])**2
+
+        #    loss_pn = loss * 0.01
+        #    loss_dict['loss_pn'] = loss_pn
+
         if isinstance(loss_dict, torch.Tensor):
             losses = loss_dict
             loss_dict = {"total_loss": loss_dict}
-        else:
-            losses = sum(loss_dict.values())
-        if not self.zero_grad_before_forward:
-            """
-            If you need to accumulate gradients or do something similar, you can
-            wrap the optimizer with your custom `zero_grad()` method.
-            """
+
+        elif len(loss_dict) > 0:
+            #print("############################")
+            #print("change by ourself....")
+            #print("############################")
+            if 'overall_loss' in loss_dict.keys():
+                losses = loss_dict['overall_loss']
+                # print(losses)
+                # assert 1 == 0
+
+            else:
+                #print("sum of all loss...")
+                # assert 1 == 0
+                # losses = sum(loss_dict.values())
+                #losses = sum((i for k, i in loss_dict.items() if (i is not None and not k.startswith('_'))))
+                #print(loss_dict)
+                losses = sum((i for k, i in loss_dict.items()))
+        """
+        If you need to accumulate gradients or do something similar, you can
+        wrap the optimizer with your custom `zero_grad()` method.
+        """
+        accumulation_steps = 8
+        # accumulation_steps = 1
+        if accumulation_steps > 1:
+            losses = losses / accumulation_steps
+            losses.backward()
+            
+            if (self.iter+1) % accumulation_steps == 0 or self.iter >= max_iter-1:
+                # print("梯度累积回传。。。")
+                #logger = logging.getLogger(__name__)
+                #logger.info("梯度累积")
+                self.optimizer.step()
+                self.optimizer.zero_grad()
+                
+        elif accumulation_steps == 1:
+               
+            losses.backward()
+            
+            self.optimizer.step()
             self.optimizer.zero_grad()
-        losses.backward()
-
-        self.after_backward()
-
-        if self.async_write_metrics:
-            # write metrics asynchronically
-            self.concurrent_executor.submit(
-                self._write_metrics, loss_dict, data_time, iter=self.iter
-            )
         else:
-            self._write_metrics(loss_dict, data_time)
+            assert len(loss_dict) == 0
+            print('特殊模式，不使用这个优化器...')
+
+        #self.optimizer.zero_grad()
+        #losses.backward()
+        # print(loss_dict.keys())
+        # assert 1 == 0
+        self._write_metrics(loss_dict, data_time)
 
         """
         If you need gradient clipping/scaling or other processing, you can
         wrap the optimizer with your custom `step()` method. But it is
         suboptimal as explained in https://arxiv.org/abs/2006.15704 Sec 3.2.4
         """
-        self.optimizer.step()
+        # 
+        #print("手动将阳性头清零")
+        #with torch.no_grad():
+            #print(self.model.model._fc2.weight.grad)
+            #print(self.model.model._fc2.bias.grad)
+        #    self.model.model._fc2.weight.grad[1:6] = 0
+        #    self.model.model._fc2.bias.grad[1:6] = 0
 
-    @property
-    def _data_loader_iter(self):
-        # only create the data loader iterator when it is used
-        if self._data_loader_iter_obj is None:
-            self._data_loader_iter_obj = iter(self.data_loader)
-        return self._data_loader_iter_obj
+            #print(self.model.model._fc2.weight.grad)
+            #print(self.model.model._fc2.bias.grad)
+            #assert 1 == 0
 
-    def reset_data_loader(self, data_loader_builder):
-        """
-        Delete and replace the current data loader with a new one, which will be created
-        by calling `data_loader_builder` (without argument).
-        """
-        del self.data_loader
-        data_loader = data_loader_builder()
-        self.data_loader = data_loader
-        self._data_loader_iter_obj = None
+        #self.optimizer.step()
+
+
+        # do eval during training
+
 
     def _write_metrics(
         self,
         loss_dict: Mapping[str, torch.Tensor],
         data_time: float,
         prefix: str = "",
-        iter: Optional[int] = None,
     ) -> None:
-        logger = logging.getLogger(__name__)
-
-        iter = self.iter if iter is None else iter
-        if (iter + 1) % self.gather_metric_period == 0:
-            try:
-                SimpleTrainer.write_metrics(loss_dict, data_time, iter, prefix)
-            except Exception:
-                logger.exception("Exception in writing metrics: ")
-                raise
+        SimpleTrainer.write_metrics(loss_dict, data_time, prefix)
 
     @staticmethod
     def write_metrics(
         loss_dict: Mapping[str, torch.Tensor],
         data_time: float,
-        cur_iter: int,
         prefix: str = "",
     ) -> None:
         """
@@ -385,20 +384,18 @@ class SimpleTrainer(TrainerBase):
         metrics_dict = {k: v.detach().cpu().item() for k, v in loss_dict.items()}
         metrics_dict["data_time"] = data_time
 
-        storage = get_event_storage()
-        # Keep track of data time per rank
-        storage.put_scalar("rank_data_time", data_time, cur_iter=cur_iter)
-
         # Gather metrics among all workers for logging
         # This assumes we do DDP-style training, which is currently the only
         # supported method in detectron2.
         all_metrics_dict = comm.gather(metrics_dict)
 
         if comm.is_main_process():
+            storage = get_event_storage()
+
             # data_time among workers can have high variance. The actual latency
             # caused by data_time is the maximum among workers.
             data_time = np.max([x.pop("data_time") for x in all_metrics_dict])
-            storage.put_scalar("data_time", data_time, cur_iter=cur_iter)
+            storage.put_scalar("data_time", data_time)
 
             # average the rest metrics
             metrics_dict = {
@@ -407,15 +404,13 @@ class SimpleTrainer(TrainerBase):
             total_losses_reduced = sum(metrics_dict.values())
             if not np.isfinite(total_losses_reduced):
                 raise FloatingPointError(
-                    f"Loss became infinite or NaN at iteration={cur_iter}!\n"
+                    f"Loss became infinite or NaN at iteration={storage.iter}!\n"
                     f"loss_dict = {metrics_dict}"
                 )
 
-            storage.put_scalar(
-                "{}total_loss".format(prefix), total_losses_reduced, cur_iter=cur_iter
-            )
+            storage.put_scalar("{}total_loss".format(prefix), total_losses_reduced)
             if len(metrics_dict) > 1:
-                storage.put_scalars(cur_iter=cur_iter, **metrics_dict)
+                storage.put_scalars(**metrics_dict)
 
     def state_dict(self):
         ret = super().state_dict()
@@ -426,10 +421,6 @@ class SimpleTrainer(TrainerBase):
         super().load_state_dict(state_dict)
         self.optimizer.load_state_dict(state_dict["optimizer"])
 
-    def after_train(self):
-        super().after_train()
-        self.concurrent_executor.shutdown(wait=True)
-
 
 class AMPTrainer(SimpleTrainer):
     """
@@ -437,43 +428,26 @@ class AMPTrainer(SimpleTrainer):
     in the training loop.
     """
 
-    def __init__(
-        self,
-        model,
-        data_loader,
-        optimizer,
-        gather_metric_period=1,
-        zero_grad_before_forward=False,
-        grad_scaler=None,
-        precision: torch.dtype = torch.float16,
-        log_grad_scaler: bool = False,
-        async_write_metrics=False,
-    ):
+    def __init__(self, model, data_loader, optimizer, grad_scaler=None):
         """
         Args:
-            model, data_loader, optimizer, gather_metric_period, zero_grad_before_forward,
-                async_write_metrics: same as in :class:`SimpleTrainer`.
+            model, data_loader, optimizer: same as in :class:`SimpleTrainer`.
             grad_scaler: torch GradScaler to automatically scale gradients.
-            precision: torch.dtype as the target precision to cast to in computations
         """
         unsupported = "AMPTrainer does not support single-process multi-device training!"
         if isinstance(model, DistributedDataParallel):
             assert not (model.device_ids and len(model.device_ids) > 1), unsupported
         assert not isinstance(model, DataParallel), unsupported
 
-        super().__init__(
-            model, data_loader, optimizer, gather_metric_period, zero_grad_before_forward
-        )
+        super().__init__(model, data_loader, optimizer)
 
         if grad_scaler is None:
             from torch.cuda.amp import GradScaler
 
             grad_scaler = GradScaler()
         self.grad_scaler = grad_scaler
-        self.precision = precision
-        self.log_grad_scaler = log_grad_scaler
 
-    def run_step(self):
+    def run_step(self, max_iter):
         """
         Implement the AMP training logic.
         """
@@ -485,34 +459,36 @@ class AMPTrainer(SimpleTrainer):
         data = next(self._data_loader_iter)
         data_time = time.perf_counter() - start
 
-        if self.zero_grad_before_forward:
-            self.optimizer.zero_grad()
-        with autocast(dtype=self.precision):
+        with autocast():
             loss_dict = self.model(data)
+            # if isinstance(loss_dict, torch.Tensor):
+            #     losses = loss_dict
+            #     loss_dict = {"total_loss": loss_dict}
+            # else:
+            #     losses = sum(loss_dict.values())
             if isinstance(loss_dict, torch.Tensor):
                 losses = loss_dict
                 loss_dict = {"total_loss": loss_dict}
+
             else:
-                losses = sum(loss_dict.values())
+                print("############################")
+                print("change by ourself in AMP....")
+                print("############################")
+                if 'overall_loss' in loss_dict.keys():
+                    losses = loss_dict['overall_loss']
+                    # print(losses)
+                    # assert 1 == 0
 
-        if not self.zero_grad_before_forward:
-            self.optimizer.zero_grad()
+                else:
+                    print("sum of all loss...")
+                    # assert 1 == 0
+                    # losses = sum(loss_dict.values())
+                    losses = sum((i for k, i in loss_dict.items() if (i is not None and not k.startswith('_'))))
 
+        self.optimizer.zero_grad()
         self.grad_scaler.scale(losses).backward()
 
-        if self.log_grad_scaler:
-            storage = get_event_storage()
-            storage.put_scalar("[metric]grad_scaler", self.grad_scaler.get_scale())
-
-        self.after_backward()
-
-        if self.async_write_metrics:
-            # write metrics asynchronically
-            self.concurrent_executor.submit(
-                self._write_metrics, loss_dict, data_time, iter=self.iter
-            )
-        else:
-            self._write_metrics(loss_dict, data_time)
+        self._write_metrics(loss_dict, data_time)
 
         self.grad_scaler.step(self.optimizer)
         self.grad_scaler.update()

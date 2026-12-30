@@ -15,12 +15,7 @@ from ..backbone import Backbone, build_backbone
 from ..postprocessing import sem_seg_postprocess
 from .build import META_ARCH_REGISTRY
 
-__all__ = [
-    "SemanticSegmentor",
-    "SEM_SEG_HEADS_REGISTRY",
-    "SemSegFPNHead",
-    "build_sem_seg_head",
-]
+__all__ = ["SemanticSegmentor", "SEM_SEG_HEADS_REGISTRY", "SemSegFPNHead", "build_sem_seg_head"]
 
 
 SEM_SEG_HEADS_REGISTRY = Registry("SEM_SEG_HEADS")
@@ -99,21 +94,14 @@ class SemanticSegmentor(nn.Module):
         """
         images = [x["image"].to(self.device) for x in batched_inputs]
         images = [(x - self.pixel_mean) / self.pixel_std for x in images]
-        images = ImageList.from_tensors(
-            images,
-            self.backbone.size_divisibility,
-            padding_constraints=self.backbone.padding_constraints,
-        )
+        images = ImageList.from_tensors(images, self.backbone.size_divisibility)
 
         features = self.backbone(images.tensor)
 
         if "sem_seg" in batched_inputs[0]:
             targets = [x["sem_seg"].to(self.device) for x in batched_inputs]
             targets = ImageList.from_tensors(
-                targets,
-                self.backbone.size_divisibility,
-                self.sem_seg_head.ignore_value,
-                self.backbone.padding_constraints,
+                targets, self.backbone.size_divisibility, self.sem_seg_head.ignore_value
             ).tensor
         else:
             targets = None
@@ -124,8 +112,8 @@ class SemanticSegmentor(nn.Module):
 
         processed_results = []
         for result, input_per_image, image_size in zip(results, batched_inputs, images.image_sizes):
-            height = input_per_image.get("height", image_size[0])
-            width = input_per_image.get("width", image_size[1])
+            height = input_per_image.get("height")
+            width = input_per_image.get("width")
             r = sem_seg_postprocess(result, image_size, height, width)
             processed_results.append({"sem_seg": r})
         return processed_results
@@ -175,8 +163,6 @@ class SemSegFPNHead(nn.Module):
         """
         super().__init__()
         input_shape = sorted(input_shape.items(), key=lambda x: x[1].stride)
-        if not len(input_shape):
-            raise ValueError("SemSegFPNHead(input_shape=) cannot be empty!")
         self.in_features = [k for k, v in input_shape]
         feature_strides = [v.stride for k, v in input_shape]
         feature_channels = [v.channels for k, v in input_shape]
@@ -255,10 +241,7 @@ class SemSegFPNHead(nn.Module):
     def losses(self, predictions, targets):
         predictions = predictions.float()  # https://github.com/pytorch/pytorch/issues/48163
         predictions = F.interpolate(
-            predictions,
-            scale_factor=self.common_stride,
-            mode="bilinear",
-            align_corners=False,
+            predictions, scale_factor=self.common_stride, mode="bilinear", align_corners=False
         )
         loss = F.cross_entropy(
             predictions, targets, reduction="mean", ignore_index=self.ignore_value

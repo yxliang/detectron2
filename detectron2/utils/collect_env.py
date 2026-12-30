@@ -73,10 +73,7 @@ def collect_env_info():
         import detectron2  # noqa
 
         data.append(
-            (
-                "detectron2",
-                detectron2.__version__ + " @" + os.path.dirname(detectron2.__file__),
-            )
+            ("detectron2", detectron2.__version__ + " @" + os.path.dirname(detectron2.__file__))
         )
     except ImportError:
         data.append(("detectron2", "failed to import"))
@@ -114,10 +111,7 @@ def collect_env_info():
                 pass
             else:
                 data.append(
-                    (
-                        "detectron2 arch flags",
-                        detect_compute_compatibility(CUDA_HOME, so_file),
-                    )
+                    ("detectron2 arch flags", detect_compute_compatibility(CUDA_HOME, so_file))
                 )
     else:
         # print compilers that are used to build extension
@@ -125,19 +119,12 @@ def collect_env_info():
         data.append(("CUDA compiler", _C.get_cuda_version()))  # cuda or hip
         if has_cuda and getattr(_C, "has_cuda", lambda: True)():
             data.append(
-                (
-                    "detectron2 arch flags",
-                    detect_compute_compatibility(CUDA_HOME, _C.__file__),
-                )
+                ("detectron2 arch flags", detect_compute_compatibility(CUDA_HOME, _C.__file__))
             )
 
     data.append(get_env_module())
     data.append(("PyTorch", torch_version + " @" + os.path.dirname(torch.__file__)))
     data.append(("PyTorch debug build", torch.version.debug))
-    try:
-        data.append(("torch._C._GLIBCXX_USE_CXX11_ABI", torch._C._GLIBCXX_USE_CXX11_ABI))
-    except Exception:
-        pass
 
     if not has_gpu:
         has_gpu_text = "No: torch.cuda.is_available() == False"
@@ -157,15 +144,6 @@ def collect_env_info():
             msg = " - invalid!" if not (ROCM_HOME and os.path.isdir(ROCM_HOME)) else ""
             data.append(("ROCM_HOME", str(ROCM_HOME) + msg))
         else:
-            try:
-                from torch.utils.collect_env import (
-                    get_nvidia_driver_version,
-                    run as _run,
-                )
-
-                data.append(("Driver version", get_nvidia_driver_version(_run)))
-            except Exception:
-                pass
             msg = " - invalid!" if not (CUDA_HOME and os.path.isdir(CUDA_HOME)) else ""
             data.append(("CUDA_HOME", str(CUDA_HOME) + msg))
 
@@ -216,26 +194,7 @@ def collect_env_info():
     return env_str
 
 
-def test_nccl_ops():
-    num_gpu = torch.cuda.device_count()
-    if os.access("/tmp", os.W_OK):
-        import torch.multiprocessing as mp
-
-        dist_url = "file:///tmp/nccl_tmp_file"
-        print("Testing NCCL connectivity ... this should not hang.")
-        mp.spawn(_test_nccl_worker, nprocs=num_gpu, args=(num_gpu, dist_url), daemon=False)
-        print("NCCL succeeded.")
-
-
-def _test_nccl_worker(rank, num_gpu, dist_url):
-    import torch.distributed as dist
-
-    dist.init_process_group(backend="NCCL", init_method=dist_url, rank=rank, world_size=num_gpu)
-    dist.barrier(device_ids=[rank])
-
-
-def main() -> None:
-    global x
+if __name__ == "__main__":
     try:
         from detectron2.utils.collect_env import collect_env_info as f
 
@@ -244,8 +203,7 @@ def main() -> None:
         print(collect_env_info())
 
     if torch.cuda.is_available():
-        num_gpu = torch.cuda.device_count()
-        for k in range(num_gpu):
+        for k in range(torch.cuda.device_count()):
             device = f"cuda:{k}"
             try:
                 x = torch.tensor([1, 2.0], dtype=torch.float32)
@@ -255,9 +213,3 @@ def main() -> None:
                     f"Unable to copy tensor to device={device}: {e}. "
                     "Your CUDA environment is broken."
                 )
-        if num_gpu > 1:
-            test_nccl_ops()
-
-
-if __name__ == "__main__":
-    main()  # pragma: no cover

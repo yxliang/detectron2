@@ -5,8 +5,7 @@ import torch
 from detectron2.layers import nonzero_tuple
 
 
-# TODO: the name is too general
-class Matcher:
+class Matcher(object):
     """
     This class assigns to each predicted "element" (e.g., a box) a ground-truth
     element. Each predicted element will have exactly zero or one matches; each
@@ -94,7 +93,7 @@ class Matcher:
 
         match_labels = matches.new_full(matches.size(), 1, dtype=torch.int8)
 
-        for l, low, high in zip(self.labels, self.thresholds[:-1], self.thresholds[1:]):
+        for (l, low, high) in zip(self.labels, self.thresholds[:-1], self.thresholds[1:]):
             low_high = (matched_vals >= low) & (matched_vals < high)
             match_labels[low_high] = l
 

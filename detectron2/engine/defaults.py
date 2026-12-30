@@ -11,6 +11,7 @@ since they are meant to represent the "common default behavior" people need in t
 
 import argparse
 import logging
+import itertools
 import os
 import sys
 import weakref
@@ -20,6 +21,7 @@ import torch
 from fvcore.nn.precise_bn import get_bn_modules
 from omegaconf import OmegaConf
 from torch.nn.parallel import DistributedDataParallel
+import torch.nn as nn
 
 import detectron2.data.transforms as T
 from detectron2.checkpoint import DetectionCheckpointer
@@ -71,6 +73,8 @@ def create_ddp_model(model, *, fp16_compression=False, **kwargs):
         return model
     if "device_ids" not in kwargs:
         kwargs["device_ids"] = [comm.get_local_rank()]
+    
+    kwargs['find_unused_parameters'] = True
     ddp = DistributedDataParallel(model, **kwargs)
     if fp16_compression:
         from torch.distributed.algorithms.ddp_comm_hooks import default as comm_hooks
@@ -123,7 +127,7 @@ Run on multiple machines:
     # PyTorch still may leave orphan processes in multi-gpu training.
     # Therefore we use a deterministic way to obtain port,
     # so that users are aware of orphan processes by seeing the port occupied.
-    port = 2**15 + 2**14 + hash(os.getuid() if sys.platform != "win32" else 1) % 2**14
+    port = 2 ** 15 + 2 ** 14 + hash(os.getuid() if sys.platform != "win32" else 1) % 2 ** 14
     parser.add_argument(
         "--dist-url",
         default="tcp://127.0.0.1:{}".format(port),
@@ -150,10 +154,16 @@ def _try_get_key(cfg, *keys, default=None):
     if isinstance(cfg, CfgNode):
         cfg = OmegaConf.create(cfg.dump())
     for k in keys:
-        none = object()
-        p = OmegaConf.select(cfg, k, default=none)
-        if p is not none:
-            return p
+        # OmegaConf.select(default=) is supported only after omegaconf2.1,
+        # but some internal users still rely on 2.0
+        parts = k.split(".")
+        # https://github.com/omry/omegaconf/issues/674
+        for p in parts:
+            if p not in cfg:
+                break
+            cfg = OmegaConf.select(cfg, p)
+        else:
+            return cfg
     return default
 
 
@@ -169,30 +179,6 @@ def _highlight(code, filename):
     lexer = Python3Lexer() if filename.endswith(".py") else YamlLexer()
     code = pygments.highlight(code, lexer, Terminal256Formatter(style="monokai"))
     return code
-
-
-# adapted from:
-# https://github.com/pytorch/tnt/blob/ebda066f8f55af6a906807d35bc829686618074d/torchtnt/utils/device.py#L328-L346
-def _set_float32_precision(precision: str = "high") -> None:
-    """Sets the precision of float32 matrix multiplications and convolution operations.
-
-    For more information, see the PyTorch docs:
-    - https://pytorch.org/docs/stable/generated/torch.set_float32_matmul_precision.html
-    - https://pytorch.org/docs/stable/backends.html#torch.backends.cudnn.allow_tf32
-
-    Args:
-        precision: The setting to determine which datatypes to use for matrix
-        multiplication and convolution operations.
-    """
-    if not (torch.cuda.is_available()):  # Not relevant for non-CUDA devices
-        return
-    # set precision for matrix multiplications
-    torch.set_float32_matmul_precision(precision)
-    # set precision for convolution operations
-    if precision == "highest":
-        torch.backends.cudnn.allow_tf32 = False
-    else:
-        torch.backends.cudnn.allow_tf32 = True
 
 
 def default_setup(cfg, args):
@@ -250,14 +236,6 @@ def default_setup(cfg, args):
             cfg, "CUDNN_BENCHMARK", "train.cudnn_benchmark", default=False
         )
 
-    fp32_precision = _try_get_key(cfg, "FLOAT32_PRECISION", "train.float32_precision", default="")
-    if fp32_precision != "":
-        logger.info(f"Set fp32 precision to {fp32_precision}")
-        _set_float32_precision(fp32_precision)
-        logger.info(f"{torch.get_float32_matmul_precision()=}")
-        logger.info(f"{torch.backends.cuda.matmul.allow_tf32=}")
-        logger.info(f"{torch.backends.cudnn.allow_tf32=}")
-
 
 def default_writers(output_dir: str, max_iter: Optional[int] = None):
     """
@@ -272,7 +250,6 @@ def default_writers(output_dir: str, max_iter: Optional[int] = None):
     Returns:
         list[EventWriter]: a list of :class:`EventWriter` objects.
     """
-    PathManager.mkdirs(output_dir)
     return [
         # It may not always print what you want to see, since it prints "common" metrics only.
         CommonMetricPrinter(max_iter),
@@ -344,12 +321,259 @@ class DefaultPredictor:
             height, width = original_image.shape[:2]
             image = self.aug.get_transform(original_image).apply_image(original_image)
             image = torch.as_tensor(image.astype("float32").transpose(2, 0, 1))
-            image.to(self.cfg.MODEL.DEVICE)
 
             inputs = {"image": image, "height": height, "width": width}
-
             predictions = self.model([inputs])[0]
             return predictions
+
+# 增加模型初始化
+def init_weights(m):
+    print("@@@@@@@@@@@@@@@@@@ 模型初始化 @@@@@@@@@@@@@@@@@@@")
+    if isinstance(m, nn.Linear):
+        if "to_qkv" in m._get_name().lower() or "proj" in m._get_name().lower():
+            print("初始化qkv")
+            torch.nn.init.xavier_uniform_(m.weight, gain=1.414)
+        elif "ffn" in m._get_name().lower():
+            print("初始化ffn")
+            torch.nn.init.kaiming_normal_(m.weight, mode="fan_in", nonlinearity="relu")
+        else:
+
+            torch.nn.init.xavier_uniform_(m.weight, gain=1.0)
+
+        if m.bias is not None:
+            m.bias.data.zero_()
+
+    elif isinstance(m, nn.LayerNorm):
+        m.weight.data.fill_(1.0)
+        m.bias.data.zero_()
+
+################
+# ema setting
+from detectron2.engine.train_loop import HookBase
+from contextlib import contextmanager
+def _remove_ddp(model):
+    from torch.nn.parallel import DistributedDataParallel
+
+    if isinstance(model, DistributedDataParallel):
+        return model.module
+    return model
+
+def may_build_model_ema(cfg, model):
+    if not cfg.MODEL_EMA:
+        return
+    model = _remove_ddp(model)
+    assert not hasattr(
+        model, "ema_state"
+    ), "Name `ema_state` is reserved for model ema."
+    model.ema_state = EMAState() # 添加到model的属性中
+    output_dir = _try_get_key(cfg, "OUTPUT_DIR", "output_dir", "train.output_dir")
+    rank = comm.get_rank()
+    logger = setup_logger(output_dir, distributed_rank=rank)
+    logger.info("Using Model EMA.")
+
+def may_get_ema_checkpointer(cfg, model):
+    if not cfg.MODEL_EMA:
+        return {}
+    model = _remove_ddp(model)
+    return {"ema_state": model.ema_state}
+
+def get_model_ema_state(model):
+    """Return the ema state stored in `model`"""
+    model = _remove_ddp(model)
+    assert hasattr(model, "ema_state")
+    ema = model.ema_state
+    return ema
+
+
+def apply_model_ema(model, state=None, save_current=False):
+    """Apply ema stored in `model` to model and returns a function to restore
+    the weights are applied
+    """
+    model = _remove_ddp(model)
+
+    if state is None:
+        state = get_model_ema_state(model)
+
+    if save_current:
+        # save current model state
+        old_state = EMAState.FromModel(model, state.device)
+    state.apply_to(model)
+
+    if save_current:
+        return old_state
+    return None
+
+class EMAState(object):
+    def __init__(self):
+        self.state = {}
+
+    @classmethod
+    def FromModel(cls, model: torch.nn.Module, device: str = ""):
+        ret = cls()
+        ret.save_from(model, device)
+        return ret
+
+    def save_from(self, model: torch.nn.Module, device: str = ""):
+        """Save model state from `model` to this object"""
+        for name, val in self.get_model_state_iterator(model):
+            val = val.detach().clone()
+            self.state[name] = val.to(device) if device else val
+        
+        assert len(self.state) > 0
+        print('func save_from: ', self.state.keys())
+        #assert 1 == 0
+    def apply_to(self, model: torch.nn.Module):
+        """Apply state to `model` from this object"""
+        #print(self.state)
+        
+        with torch.no_grad():
+            for name, val in self.get_model_state_iterator(model):
+                #print(name)
+                assert (
+                    name in self.state
+                ), f"Name {name} not existed, available names {self.state.keys()}"
+                val.copy_(self.state[name])
+
+    def get_ema_model(self, model):
+        ret = copy.deepcopy(model)
+        self.apply_to(ret)
+        return ret
+
+    @property
+    def device(self):
+        if not self.has_inited():
+            return None
+        return next(iter(self.state.values())).device
+
+    def to(self, device):
+        for name in self.state:
+            self.state[name] = self.state[name].to(device)
+        return self
+
+    def has_inited(self):
+        return self.state
+
+    def clear(self):
+        #assert 1 == 0
+        self.state.clear()
+        return self
+
+    def get_model_state_iterator(self, model):
+        param_iter = model.named_parameters()
+        buffer_iter = model.named_buffers()
+        return itertools.chain(param_iter, buffer_iter)
+
+    def state_dict(self):
+        return self.state
+
+    def load_state_dict(self, state_dict, strict: bool = True):
+        self.clear()
+        for x, y in state_dict.items():
+            self.state[x] = y
+        return torch.nn.modules.module._IncompatibleKeys(
+            missing_keys=[], unexpected_keys=[]
+        )
+
+    def __repr__(self):
+        ret = f"EMAState(state=[{','.join(self.state.keys())}])"
+        return ret
+
+class EMAUpdater(object):
+    """Model Exponential Moving Average
+    Keep a moving average of everything in the model state_dict (parameters and
+    buffers). This is intended to allow functionality like
+    https://www.tensorflow.org/api_docs/python/tf/train/ExponentialMovingAverage
+    Note:  It's very important to set EMA for ALL network parameters (instead of
+    parameters that require gradient), including batch-norm moving average mean
+    and variance.  This leads to significant improvement in accuracy.
+    For example, for EfficientNetB3, with default setting (no mixup, lr exponential
+    decay) without bn_sync, the EMA accuracy with EMA on params that requires
+    gradient is 79.87%, while the corresponding accuracy with EMA on all params
+    is 80.61%.
+    Also, bn sync should be switched on for EMA.
+    """
+
+    def __init__(self, state: EMAState, decay: float = 0.999, device: str = ""):
+        self.decay = decay
+        self.device = device
+
+        self.state = state
+        print("初始化EMA")
+        #assert 1 == 0
+
+    def init_state(self, model):
+        self.state.clear()
+        self.state.save_from(model, self.device)
+        #assert 1==0
+
+    def update(self, model):
+        with torch.no_grad():
+            # print("update ema state...")
+
+            for name, val in self.state.get_model_state_iterator(model):
+                ema_val = self.state.state[name]
+                if self.device:
+                    val = val.to(self.device)
+                # 指数移动平均
+                ema_val.copy_(ema_val * self.decay + val * (1.0 - self.decay))
+        
+
+class EMAHook(HookBase):
+    def __init__(self, cfg, model):
+        model = _remove_ddp(model)
+        assert cfg.MODEL_EMA
+        assert hasattr(
+            model, "ema_state"
+        ), "Call `may_build_model_ema` first to initilaize the model ema"
+        self.model = model
+        self.ema = self.model.ema_state
+        self.device = cfg.device
+        self.ema_updater = EMAUpdater(
+            self.model.ema_state, decay=cfg.MODEL_EMA_DECAY, device=self.device
+        )
+        print("init EMAHook")
+
+    def before_train(self):
+        #assert 1 == 0
+        if self.ema.has_inited():
+            #assert 1 == 0
+            self.ema.to(self.device)
+        else:
+            #assert 1 == 0
+            print("初始化ema...")
+
+            self.ema_updater.init_state(self.model)
+
+    def after_train(self):
+        pass
+
+    def before_step(self):
+        pass
+
+    def after_step(self):
+        if not self.model.train:
+            return
+        self.ema_updater.update(self.model)
+
+@contextmanager
+def apply_model_ema_and_restore(model, state=None):
+    """Apply ema stored in `model` to model and returns a function to restore
+    the weights are applied
+    """
+    model = _remove_ddp(model)
+
+    if state is None:
+        state = get_model_ema_state(model)
+        #state = model.ema_state
+
+    old_state = EMAState.FromModel(model, state.device)
+    #state.apply_to(model)
+    yield old_state
+    old_state.apply_to(model)
+
+
+##########################
+##########################
 
 
 class DefaultTrainer(TrainerBase):
@@ -408,6 +632,42 @@ class DefaultTrainer(TrainerBase):
 
         # Assume these objects must be constructed in this order.
         model = self.build_model(cfg)
+        
+        # 对整个模型应用初始化
+        model.apply(init_weights)
+        
+        #assert 1 == 0
+        #pre = cfg.MODEL.NUM_CLASSES > 10 and (cfg.MODEL.WEIGHTS is None or cfg.MODEL.WEIGHTS == '')
+        pre = cfg.MODEL.NUM_CLASSES > 10
+        #pre = False
+        if pre:
+            print("@@@@@@@@@@@@@@@@@@@@@@@@@@ load pretrained weights///")
+            #pth_weight = torch.load('./rtdetr_r101vd_2x_coco_objects365_from_paddle.pth')['ema']['module']
+            pth_weight = torch.load('./rtdetr_r50vd_2x_coco_objects365_from_paddle.pth')['ema']['module']
+            #pth_weight = torch.load('./faster_rcnn_ResNeSt_50_FPN_syncbn_range-scale_1x-ad123c0b.pth')['model']
+            #pth_weight = torch.load('./rtdetr_r18vd_5x_coco_objects365_from_paddle.pth')['ema']['module']
+            #pth_weight = torch.load('./dfine_x_obj365.pth')['model']
+
+            opth_weight = OrderedDict()
+            for k in pth_weight.keys():
+                if 'score_head' in k or 'class_' in k:
+                    continue
+
+                #if 'backbone' in k:
+                opth_weight['model.'+k] = pth_weight[k]
+                
+            
+            #print(opth_weight.keys())
+            #model.load_state_dict(opth_weight, strict=False)
+        
+        print("####################################################@@@@@@@@@@@@@@@@@@@@@@@@@@@@@")
+        #for p, v in model.named_parameters():
+        #    if 'backbone' in p:
+        #        print('load on engine: ', p, v)
+        #        break
+
+        #assert 1 == 0
+
         optimizer = self.build_optimizer(cfg, model)
         data_loader = self.build_train_loader(cfg)
 
@@ -417,15 +677,30 @@ class DefaultTrainer(TrainerBase):
         )
 
         self.scheduler = self.build_lr_scheduler(cfg, optimizer)
+        # add ema
+        kwargs = {
+            'trainer': weakref.proxy(self),
+        }
+        kwargs.update(may_get_ema_checkpointer(cfg, model)) # 添加ema到checkpointables
+
+        ###
         self.checkpointer = DetectionCheckpointer(
             # Assume you want to save checkpoints together with logs/statistics
             model,
             cfg.OUTPUT_DIR,
-            trainer=weakref.proxy(self),
+            #trainer=weakref.proxy(self),
+            **kwargs,
         )
+
         self.start_iter = 0
         self.max_iter = cfg.SOLVER.MAX_ITER
         self.cfg = cfg
+        
+        
+        #old_param = {}
+        #for n, v in self.model.named_parameters():
+        #    old[param] = v.detach()
+        #self.old_param = old_param
 
         self.register_hooks(self.build_hooks())
 
@@ -463,19 +738,19 @@ class DefaultTrainer(TrainerBase):
 
         ret = [
             hooks.IterationTimer(),
+            # add ema
+            EMAHook(self.cfg, self.model) if cfg.MODEL_EMA else None, # add EMA hook
             hooks.LRScheduler(),
-            (
-                hooks.PreciseBN(
-                    # Run at the same freq as (but before) evaluation.
-                    cfg.TEST.EVAL_PERIOD,
-                    self.model,
-                    # Build a new data loader to not affect training
-                    self.build_train_loader(cfg),
-                    cfg.TEST.PRECISE_BN.NUM_ITER,
-                )
-                if cfg.TEST.PRECISE_BN.ENABLED and get_bn_modules(self.model)
-                else None
-            ),
+            hooks.PreciseBN(
+                # Run at the same freq as (but before) evaluation.
+                cfg.TEST.EVAL_PERIOD,
+                self.model,
+                # Build a new data loader to not affect training
+                self.build_train_loader(cfg),
+                cfg.TEST.PRECISE_BN.NUM_ITER,
+            )
+            if cfg.TEST.PRECISE_BN.ENABLED and get_bn_modules(self.model)
+            else None,
         ]
 
         # Do PreciseBN before checkpointer, because it updates the model and need to
@@ -525,18 +800,9 @@ class DefaultTrainer(TrainerBase):
             verify_results(self.cfg, self._last_eval_results)
             return self._last_eval_results
 
-    def run_step(self):
+    def run_step(self, max_iter):
         self._trainer.iter = self.iter
-        self._trainer.run_step()
-
-    def state_dict(self):
-        ret = super().state_dict()
-        ret["_trainer"] = self._trainer.state_dict()
-        return ret
-
-    def load_state_dict(self, state_dict):
-        super().load_state_dict(state_dict)
-        self._trainer.load_state_dict(state_dict["_trainer"])
+        self._trainer.run_step(max_iter)
 
     @classmethod
     def build_model(cls, cfg):
@@ -550,6 +816,10 @@ class DefaultTrainer(TrainerBase):
         model = build_model(cfg)
         logger = logging.getLogger(__name__)
         logger.info("Model:\n{}".format(model))
+        
+        # add ema
+        may_build_model_ema(cfg, model)
+
         return model
 
     @classmethod
@@ -608,13 +878,26 @@ please implement `build_evaluator()` in subclasses (see train_net.py for example
 Alternatively, you can call evaluation functions yourself (see Colab balloon tutorial for example).
 """
         )
-
+    
+    # add ema
     @classmethod
     def test(cls, cfg, model, evaluators=None):
-        """
-        Evaluate the given model. The given model is expected to already contain
-        weights to evaluate.
+        # model with ema weights
+        logger = logging.getLogger("detectron2")
+        if cfg.MODEL_EMA:
+            logger.info("Run evaluation with EMA.")
+            #assert 1 == 0
+            with apply_model_ema_and_restore(model):
+                results = cls.do_test(cfg, model, evaluators=evaluators)
+        else:
+            #assert 1 == 0
+            results = cls.do_test(cfg, model, evaluators=evaluators)
+        return results
 
+
+    @classmethod
+    def do_test(cls, cfg, model, evaluators=None):
+        """
         Args:
             cfg (CfgNode):
             model (nn.Module):

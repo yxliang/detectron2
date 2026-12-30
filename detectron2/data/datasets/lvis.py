@@ -10,7 +10,6 @@ from detectron2.utils.file_io import PathManager
 from .builtin_meta import _get_coco_instances_meta
 from .lvis_v0_5_categories import LVIS_CATEGORIES as LVIS_V0_5_CATEGORIES
 from .lvis_v1_categories import LVIS_CATEGORIES as LVIS_V1_CATEGORIES
-from .lvis_v1_category_image_count import LVIS_CATEGORY_IMAGE_COUNT as LVIS_V1_CATEGORY_IMAGE_COUNT
 
 """
 This file contains functions to parse LVIS-format annotations into dicts in the
@@ -38,7 +37,7 @@ def register_lvis_instances(name, metadata, json_file, image_root):
     )
 
 
-def load_lvis_json(json_file, image_root, dataset_name=None, extra_annotation_keys=None):
+def load_lvis_json(json_file, image_root, dataset_name=None):
     """
     Load a json file in LVIS's annotation format.
 
@@ -48,9 +47,6 @@ def load_lvis_json(json_file, image_root, dataset_name=None, extra_annotation_ke
         dataset_name (str): the name of the dataset (e.g., "lvis_v0.5_train").
             If provided, this function will put "thing_classes" into the metadata
             associated with this dataset.
-        extra_annotation_keys (list[str]): list of per-annotation keys that should also be
-            loaded into the dataset dict (besides "bbox", "bbox_mode", "category_id",
-            "segmentation"). The values for these keys will be returned as-is.
 
     Returns:
         list[dict]: a list of dicts in Detectron2 standard format. (See
@@ -110,13 +106,6 @@ def load_lvis_json(json_file, image_root, dataset_name=None, extra_annotation_ke
 
     logger.info("Loaded {} images in the LVIS format from {}".format(len(imgs_anns), json_file))
 
-    if extra_annotation_keys:
-        logger.info(
-            "The following extra annotation keys will be loaded: {} ".format(extra_annotation_keys)
-        )
-    else:
-        extra_annotation_keys = []
-
     def get_file_name(img_root, img_dict):
         # Determine the path including the split folder ("train2017", "val2017", "test2017") from
         # the coco_url field. Example:
@@ -126,7 +115,7 @@ def load_lvis_json(json_file, image_root, dataset_name=None, extra_annotation_ke
 
     dataset_dicts = []
 
-    for img_dict, anno_dict_list in imgs_anns:
+    for (img_dict, anno_dict_list) in imgs_anns:
         record = {}
         record["file_name"] = get_file_name(image_root, img_dict)
         record["height"] = img_dict["height"]
@@ -156,8 +145,6 @@ def load_lvis_json(json_file, image_root, dataset_name=None, extra_annotation_ke
             ), "Annotation contains an invalid polygon with < 3 points"
             assert len(segm) > 0
             obj["segmentation"] = segm
-            for extra_ann_key in extra_annotation_keys:
-                obj[extra_ann_key] = anno[extra_ann_key]
             objs.append(obj)
         record["annotations"] = objs
         dataset_dicts.append(record)
@@ -206,15 +193,11 @@ def _get_lvis_instances_meta_v1():
     # Ensure that the category list is sorted by id
     lvis_categories = sorted(LVIS_V1_CATEGORIES, key=lambda x: x["id"])
     thing_classes = [k["synonyms"][0] for k in lvis_categories]
-    meta = {
-        "thing_classes": thing_classes,
-        "class_image_count": LVIS_V1_CATEGORY_IMAGE_COUNT,
-    }
+    meta = {"thing_classes": thing_classes}
     return meta
 
 
-def main() -> None:
-    global logger
+if __name__ == "__main__":
     """
     Test the LVIS json dataset loader.
 
@@ -223,12 +206,11 @@ def main() -> None:
             path/to/json path/to/image_root dataset_name vis_limit
     """
     import sys
-
-    import detectron2.data.datasets  # noqa  # add pre-defined metadata
     import numpy as np
     from detectron2.utils.logger import setup_logger
-    from detectron2.utils.visualizer import Visualizer
     from PIL import Image
+    import detectron2.data.datasets  # noqa # add pre-defined metadata
+    from detectron2.utils.visualizer import Visualizer
 
     logger = setup_logger(name=__name__)
     meta = MetadataCatalog.get(sys.argv[3])
@@ -244,7 +226,3 @@ def main() -> None:
         vis = visualizer.draw_dataset_dict(d)
         fpath = os.path.join(dirname, os.path.basename(d["file_name"]))
         vis.save(fpath)
-
-
-if __name__ == "__main__":
-    main()  # pragma: no cover
